@@ -1,0 +1,732 @@
+#!/usr/bin/env bash
+# TMD (Terminal Media Dashboard) - Pure-Bash TUI Media & ASCII/Braille Video Player
+
+set -u
+
+# Resolve project lib directory relative to symlinked or direct executable
+TMD_BIN_PATH="${BASH_SOURCE[0]}"
+while [[ -L "$TMD_BIN_PATH" ]]; do
+    TMD_BIN_DIR="$(cd -P "$(dirname "$TMD_BIN_PATH")" && pwd)"
+    TMD_BIN_PATH="$(readlink "$TMD_BIN_PATH")"
+    [[ "$TMD_BIN_PATH" != /* ]] && TMD_BIN_PATH="$TMD_BIN_DIR/$TMD_BIN_PATH"
+done
+TMD_ROOT_DIR="$(cd -P "$(dirname "$TMD_BIN_PATH")/.." && pwd)"
+if [[ -f "$TMD_ROOT_DIR/lib/tmd/config.sh" ]]; then
+    TMD_LIB_DIR="$TMD_ROOT_DIR/lib/tmd"
+else
+    TMD_LIB_DIR="$TMD_ROOT_DIR/lib"
+fi
+
+# shellcheck source=lib/config.sh
+source "$TMD_LIB_DIR/config.sh"
+# shellcheck source=lib/log.sh
+source "$TMD_LIB_DIR/log.sh"
+# shellcheck source=lib/terminal.sh
+source "$TMD_LIB_DIR/terminal.sh"
+# shellcheck source=lib/ipc.sh
+source "$TMD_LIB_DIR/ipc.sh"
+# shellcheck source=lib/figlet.sh
+source "$TMD_LIB_DIR/figlet.sh"
+# shellcheck source=lib/media.sh
+source "$TMD_LIB_DIR/media.sh"
+# shellcheck source=lib/render.sh
+source "$TMD_LIB_DIR/render.sh"
+# shellcheck source=lib/tui.sh
+source "$TMD_LIB_DIR/tui.sh"
+
+TMD_PLAYBACK_ARMED=0
+TMD_CLEANED_UP=0
+TMD_TARGET_FPS="$TMD_FPS"   # User-requested FPS; TMD_FPS may be lowered adaptively
+
+# Restart the frame decoder at the current audio position if video is visible
+restart_video_if_playing() {
+    if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+        render_clear_canvas
+        render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+    fi
+}
+
+# Show the full (untruncated) name of the highlighted sidebar item in the status line
+tui_show_selected_title() {
+    (( ${#TMD_VIEW_INDICES[@]} == 0 )) && return 0
+    local real_idx="${TMD_VIEW_INDICES[TMD_CURSOR_IDX]}"
+    local label="${TMD_PLAYLIST_LABELS[real_idx]:-${TMD_PLAYLIST[real_idx]##*/}}"
+    tui_set_status "▸ $label" 3
+    tui_draw_hud
+}
+
+usage() {
+    cat <<EOF
+TMD v${TMD_VERSION} - Terminal Media Dashboard (Pure-Bash + Unicode Braille/ASCII Player)
+
+Usage:
+  tmd [OPTIONS] [PATH_OR_URL]
+
+Options:
+  -m, --mode <MODE>    Render mode: braille, braille-mono, ascii, ascii-mono, audio
+                       (default: braille)
+  -f, --fps <N>        Target video frame rate, 1-60 (default: ${TMD_DEFAULT_FPS})
+  -b, --no-sidebar     Start with file browser sidebar collapsed
+  -q, --quality <Q>    Video size preset: lite, normal, high (default: normal)
+      --debug          Enable debug logging to \$TMD_LOG_FILE
+  -h, --help           Show this help message and exit
+  -v, --version        Show version and exit
+
+Controls inside TUI:
+  Space          Play / Pause            ← / →          Seek -5s / +5s
+  ↑ / ↓ (j / k)  Navigate playlist       [ / ]          Seek -30s / +30s
+  Enter          Open dir / Play file    + / -          Volume +5% / -5%
+  n / p          Next / Prev track       m              Cycle render mode
+  v / Esc        Hide/show video pixels  b / Tab        Toggle sidebar
+  w              Sidebar width           Q              Video quality (lite/normal/high)
+  u              Stream URL (yt-dlp)     /              Filter playlist
+  y              Search YouTube          L              Back to local files
+  ?              Help overlay            q              Quit
+EOF
+}
+
+check_dependencies() {
+    local -a missing=()
+    local cmd
+    for cmd in mpv ffmpeg socat awk od stdbuf; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        printf 'Error: missing required dependencies: %s\n' "${missing[*]}" >&2
+        printf 'On Arch Linux: sudo pacman -S mpv ffmpeg socat gawk coreutils\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+normalize_mode_flag() {
+    case "${1,,}" in
+        braille|braille_color|braille-color) printf 'braille_color' ;;
+        braille-mono|braille_mono)           printf 'braille_mono' ;;
+        ascii|ascii_color|ascii-color)       printf 'ascii_color' ;;
+        ascii-mono|ascii_mono)               printf 'ascii_mono' ;;
+        audio|figlet)                        printf 'audio' ;;
+        *) return 1 ;;
+    esac
+}
+
+cleanup() {
+    [[ "$TMD_CLEANED_UP" -eq 1 ]] && return 0
+    TMD_CLEANED_UP=1
+    render_fifo_close
+    ipc_stop
+    term_restore
+    rm -rf "$TMD_RUNTIME_DIR" 2>/dev/null || true
+}
+
+on_signal() {
+    TMD_RUNNING=0
+    cleanup
+    exit 130
+}
+
+play_source() {
+    local source="$1"
+    local display_title="${2:-}"
+
+    TMD_CUR_STATE="LOADING"
+    # Each new track starts back at the user's FPS (adaptive drop is per-track)
+    TMD_FPS="$TMD_TARGET_FPS"
+    TMD_RESYNC_COUNT=0
+    TMD_CUR_SOURCE="$source"
+    TMD_CUR_STREAM_URL="$source"
+    TMD_CUR_AUDIO_URL="$source"
+    TMD_CUR_TIME_POS="0"
+    TMD_CUR_DURATION="0"
+    TMD_CUR_PAUSED=0
+    TMD_PLAYBACK_ARMED=0
+    tui_draw_hud
+
+    if media_is_url "$source"; then
+        tui_set_status "Resolving stream URL..." 10
+        tui_draw_hud
+        if media_resolve_url "$source" >/dev/null; then
+            TMD_CUR_STREAM_URL="$TMD_RESOLVED_VIDEO_URL"
+            TMD_CUR_AUDIO_URL="$TMD_RESOLVED_AUDIO_URL"
+            [[ -z "$display_title" ]] && display_title="$TMD_RESOLVED_TITLE"
+        else
+            TMD_CUR_STATE="STOPPED"
+            local err_detail="${TMD_LAST_MEDIA_ERR:-check yt-dlp / network}"
+            tui_set_status "Stream error: $(str_truncate "$err_detail" 72)" 6
+            tui_draw_hud
+            return 1
+        fi
+    fi
+
+    [[ -z "$display_title" ]] && display_title="${source##*/}"
+    TMD_CUR_TITLE="$display_title"
+
+    media_probe "$TMD_CUR_STREAM_URL"
+
+    if ! ipc_load "$TMD_CUR_AUDIO_URL"; then
+        TMD_CUR_STATE="STOPPED"
+        tui_set_status "mpv failed to load media" 4
+        tui_draw_hud
+        return 1
+    fi
+
+    # Unpause if previously paused
+    ipc_set_prop_bool "pause" "false"
+    TMD_CUR_PAUSED=0
+    TMD_CUR_STATE="PLAYING"
+    TMD_PLAYBACK_ARMED=1
+    TMD_STATUS_MSG=""
+
+    tui_draw_topbar
+    tui_draw_sidebar
+    tui_draw_viewport_frame
+    tui_draw_hud
+
+    if [[ "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+        render_clear_canvas
+        render_start "$TMD_CUR_STREAM_URL" "0"
+    else
+        render_stop
+        render_clear_canvas
+        render_draw_audio_dashboard
+    fi
+}
+
+activate_cursor_item() {
+    local count=${#TMD_VIEW_INDICES[@]}
+    (( count == 0 )) && return 0
+
+    local real_idx="${TMD_VIEW_INDICES[TMD_CURSOR_IDX]}"
+    local item="${TMD_PLAYLIST[real_idx]}"
+    local kind="${TMD_PLAYLIST_TYPES[real_idx]}"
+
+    if [[ "$kind" == "dir" || "$kind" == "parent" || "$kind" == "back_local" ]]; then
+        TMD_FILTER=""
+        TMD_CURSOR_IDX=0
+        TMD_SCROLL_OFFSET=0
+        media_scan_dir "$item"
+        tui_draw_searchbar
+        tui_draw_sidebar
+    else
+        TMD_ACTIVE_IDX="$real_idx"
+        local label="${TMD_PLAYLIST_LABELS[real_idx]:-}"
+        [[ "$kind" == "yt" || "$kind" == "stream" ]] || label=""
+        play_source "$item" "$label"
+    fi
+}
+
+step_playlist_track() {
+    local dir="$1" # 1 for next, -1 for prev
+    local total=${#TMD_PLAYLIST[@]}
+    (( total == 0 )) && return 0
+
+    local start=$(( TMD_ACTIVE_IDX < 0 ? 0 : TMD_ACTIVE_IDX ))
+    local step i idx kind
+    for (( step = 1; step <= total; step++ )); do
+        idx=$(( (start + dir * step + total * 10) % total ))
+        kind="${TMD_PLAYLIST_TYPES[idx]}"
+        if [[ "$kind" == "video" || "$kind" == "audio" || "$kind" == "stream" || "$kind" == "yt" ]]; then
+            TMD_ACTIVE_IDX="$idx"
+            # Sync cursor if visible
+            local v
+            for (( v = 0; v < ${#TMD_VIEW_INDICES[@]}; v++ )); do
+                if (( TMD_VIEW_INDICES[v] == idx )); then
+                    TMD_CURSOR_IDX="$v"
+                    break
+                fi
+            done
+            play_source "${TMD_PLAYLIST[idx]}"
+            return 0
+        fi
+    done
+}
+
+cycle_render_mode() {
+    case "$TMD_MODE" in
+        braille_color) TMD_MODE="braille_mono";  TMD_VIDEO_MODE="$TMD_MODE" ;;
+        braille_mono)  TMD_MODE="ascii_color";   TMD_VIDEO_MODE="$TMD_MODE" ;;
+        ascii_color)   TMD_MODE="ascii_mono";    TMD_VIDEO_MODE="$TMD_MODE" ;;
+        ascii_mono)    TMD_MODE="audio" ;;
+        audio)         TMD_MODE="braille_color"; TMD_VIDEO_MODE="$TMD_MODE" ;;
+    esac
+    apply_render_mode_change
+}
+
+toggle_audio_video_view() {
+    if [[ "$TMD_MODE" == "audio" ]]; then
+        TMD_MODE="$TMD_VIDEO_MODE"
+    else
+        TMD_MODE="audio"
+    fi
+    apply_render_mode_change
+}
+
+apply_render_mode_change() {
+    tui_set_status "Mode: $(tui_mode_label)" 2
+    tui_draw_topbar
+    tui_draw_hud
+    render_clear_canvas
+    if [[ "$TMD_CUR_STATE" != "STOPPED" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+        render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+    else
+        render_stop
+        render_draw_audio_dashboard
+    fi
+}
+
+handle_seek() {
+    local delta="$1"
+    [[ "$TMD_CUR_STATE" == "STOPPED" || -z "$TMD_CUR_SOURCE" ]] && return 0
+
+    ipc_seek_relative "$delta"
+    sleep 0.04
+    ipc_poll_state
+
+    if [[ "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+        render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+    else
+        render_draw_audio_dashboard
+    fi
+    tui_draw_hud
+}
+
+handle_speed_delta() {
+    local delta="$1"
+    local new_spd
+    new_spd="$(LC_ALL=C awk -v s="$TMD_SPEED" -v d="$delta" '
+        BEGIN {
+            n = s + d
+            if (n < 0.25) n = 0.25
+            if (n > 3.0)  n = 3.0
+            printf "%.2f", n
+        }')"
+    ipc_set_speed "$new_spd"
+    tui_set_status "Speed: ${TMD_SPEED}x" 2
+    tui_draw_topbar
+    tui_draw_hud
+}
+
+handle_key() {
+    local key="$1"
+
+    # When help modal is open, any key closes it cleanly
+    if [[ "$TMD_SHOW_HELP" -eq 1 ]]; then
+        TMD_SHOW_HELP=0
+        tui_redraw_all
+        restart_video_if_playing
+        return 0
+    fi
+
+    # Read remaining bytes if Escape sequence was pressed
+    if [[ "$key" == $'\e' ]]; then
+        local seq=""
+        IFS= read -rsn1 -t 0.02 seq || true
+        if [[ "$seq" == "[" ]]; then
+            local code=""
+            IFS= read -rsn1 -t 0.02 code || true
+            case "$code" in
+                A) key="UP" ;;
+                B) key="DOWN" ;;
+                C) key="RIGHT" ;;
+                D) key="LEFT" ;;
+                5|6)
+                    local _tilde=""
+                    IFS= read -rsn1 -t 0.02 _tilde || true
+                    [[ "$code" == "5" ]] && key="PGUP" || key="PGDN"
+                    ;;
+                *) return 0 ;;
+            esac
+        else
+            # Standalone Esc = universal "get me out" key:
+            #   1) sidebar hidden      -> bring the sidebar back
+            #   2) video is rendering  -> hide video pixels, keep audio playing
+            if [[ "$TMD_SHOW_SIDEBAR" -eq 0 ]]; then
+                key="b"
+            elif [[ "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" && "$TMD_CUR_STATE" != "STOPPED" ]]; then
+                key="v"
+            else
+                return 0
+            fi
+        fi
+    fi
+
+    case "$key" in
+        q)
+            TMD_RUNNING=0
+            ;;
+        Q)
+            TMD_QUALITY=$(( (TMD_QUALITY + 1) % 3 ))
+            local qlbl
+            case "$TMD_QUALITY" in
+                0) qlbl="LITE (56x18, lowest CPU)" ;;
+                1) qlbl="NORMAL (72x22)" ;;
+                2) qlbl="HIGH (full viewport, heaviest)" ;;
+            esac
+            # Changing quality also resets adaptive FPS back to the user's target
+            TMD_FPS="$TMD_TARGET_FPS"
+            TMD_RESYNC_COUNT=0
+            tui_set_status "Video quality: $qlbl" 3
+            tui_redraw_all
+            restart_video_if_playing
+            ;;
+        w|W)
+            TMD_SIDEBAR_SIZE=$(( (TMD_SIDEBAR_SIZE + 1) % 3 ))
+            TMD_SHOW_SIDEBAR=1
+            local wlbl=("narrow" "medium" "wide")
+            tui_set_status "Sidebar: ${wlbl[TMD_SIDEBAR_SIZE]}" 2
+            tui_redraw_all
+            restart_video_if_playing
+            ;;
+        UP|k|K)
+            if (( TMD_CURSOR_IDX > 0 )); then
+                (( TMD_CURSOR_IDX-- ))
+                tui_draw_sidebar
+                tui_show_selected_title
+            fi
+            ;;
+        DOWN|j|J)
+            if (( TMD_CURSOR_IDX < ${#TMD_VIEW_INDICES[@]} - 1 )); then
+                (( TMD_CURSOR_IDX++ ))
+                tui_draw_sidebar
+                tui_show_selected_title
+            fi
+            ;;
+        PGUP)
+            (( TMD_CURSOR_IDX -= 10 ))
+            (( TMD_CURSOR_IDX < 0 )) && TMD_CURSOR_IDX=0
+            tui_draw_sidebar
+            ;;
+        PGDN)
+            (( TMD_CURSOR_IDX += 10 ))
+            local max_i=$(( ${#TMD_VIEW_INDICES[@]} - 1 ))
+            (( max_i < 0 )) && max_i=0
+            (( TMD_CURSOR_IDX > max_i )) && TMD_CURSOR_IDX="$max_i"
+            tui_draw_sidebar
+            ;;
+        ""|$'\n'|$'\r')
+            activate_cursor_item
+            ;;
+        " ")
+            if [[ -z "$TMD_CUR_SOURCE" ]]; then
+                activate_cursor_item
+            else
+                ipc_toggle_pause
+                ipc_poll_state
+                if [[ "$TMD_CUR_PAUSED" -eq 1 ]]; then
+                    TMD_CUR_STATE="PAUSED"
+                else
+                    TMD_CUR_STATE="PLAYING"
+                fi
+                tui_draw_hud
+                if [[ "$TMD_MODE" == "audio" || "$TMD_CUR_KIND" != "video" ]]; then
+                    render_draw_audio_dashboard
+                fi
+            fi
+            ;;
+        s|S)
+            render_stop
+            ipc_stop_playback
+            TMD_PLAYBACK_ARMED=0
+            TMD_CUR_STATE="STOPPED"
+            TMD_CUR_TIME_POS="0"
+            TMD_CUR_PAUSED=0
+            tui_draw_hud
+            render_clear_canvas
+            render_draw_audio_dashboard
+            ;;
+        n|N)
+            step_playlist_track 1
+            ;;
+        p|P)
+            step_playlist_track -1
+            ;;
+        LEFT)
+            handle_seek "-${TMD_SEEK_STEP}"
+            ;;
+        RIGHT)
+            handle_seek "${TMD_SEEK_STEP}"
+            ;;
+        "[")
+            handle_seek "-${TMD_SEEK_BIG_STEP}"
+            ;;
+        "]")
+            handle_seek "${TMD_SEEK_BIG_STEP}"
+            ;;
+        "+"|"=")
+            ipc_set_volume "$(( TMD_VOLUME + TMD_VOLUME_STEP ))"
+            tui_set_status "Volume: ${TMD_VOLUME}%" 2
+            tui_draw_topbar
+            tui_draw_hud
+            ;;
+        "-"|"_")
+            ipc_set_volume "$(( TMD_VOLUME - TMD_VOLUME_STEP ))"
+            tui_set_status "Volume: ${TMD_VOLUME}%" 2
+            tui_draw_topbar
+            tui_draw_hud
+            ;;
+        "<"|",")
+            handle_speed_delta "-0.25"
+            ;;
+        ">"|".")
+            handle_speed_delta "0.25"
+            ;;
+        m|M)
+            cycle_render_mode
+            ;;
+        v|V)
+            toggle_audio_video_view
+            ;;
+        b|B|$'\t')
+            TMD_SHOW_SIDEBAR=$(( 1 - TMD_SHOW_SIDEBAR ))
+            tui_redraw_all
+            if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+                render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+            fi
+            ;;
+        y|Y)
+            tui_focus_searchbar
+            local yt_q="$TMD_INPUT_RESULT"
+            if [[ -n "$yt_q" ]]; then
+                tui_set_status "Searching YouTube for \"$yt_q\"..." 15
+                tui_draw_hud
+                local yt_rc=0
+                media_search_youtube "$yt_q" 12 || yt_rc=$?
+                if (( yt_rc == 0 )); then
+                    # Ensure sidebar is visible so user sees results immediately
+                    TMD_SHOW_SIDEBAR=1
+                    (( ${#TMD_VIEW_INDICES[@]} > 1 )) && TMD_CURSOR_IDX=1
+                    tui_set_status "Found $(( ${#TMD_PLAYLIST[@]} - 1 )) YouTube results — press Enter to play" 4
+                elif (( yt_rc == 2 )); then
+                    tui_set_status "yt-dlp not found — install yt-dlp to search YouTube" 4
+                else
+                    tui_set_status "No YouTube results or network error for \"$yt_q\"" 4
+                fi
+            fi
+            tui_redraw_all
+            if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+                render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+            fi
+            ;;
+        L|l)
+            if [[ "$TMD_IN_YT_MODE" -eq 1 ]]; then
+                TMD_FILTER=""
+                TMD_CURSOR_IDX=0
+                TMD_SCROLL_OFFSET=0
+                media_scan_dir "$TMD_CWD"
+                tui_set_status "Returned to local browser" 2
+                tui_draw_searchbar
+                tui_draw_sidebar
+                tui_draw_hud
+            fi
+            ;;
+        u|U)
+            tui_prompt_modal "Stream Media URL" "Enter YouTube or direct media URL:" ""
+            local url_in="$TMD_INPUT_RESULT"
+            tui_redraw_all
+            if [[ -n "$url_in" ]]; then
+                local new_idx
+                new_idx="$(media_add_url_item "$url_in")"
+                TMD_ACTIVE_IDX="$new_idx"
+                play_source "$url_in"
+            elif [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+                render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+            fi
+            ;;
+        "/")
+            tui_prompt_modal "Filter Playlist" "Filter items in current folder (empty clears):" "$TMD_FILTER"
+            if [[ "$TMD_INPUT_CANCELLED" -eq 0 ]]; then
+                TMD_FILTER="$TMD_INPUT_RESULT"
+                TMD_CURSOR_IDX=0
+                TMD_SCROLL_OFFSET=0
+                media_apply_filter
+            fi
+            tui_redraw_all
+            if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+                render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+            fi
+            ;;
+        "?")
+            TMD_SHOW_HELP=1
+            tui_draw_help_modal
+            ;;
+    esac
+}
+
+main() {
+    local target_arg=""
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h|--help)
+                usage
+                return 0
+                ;;
+            -v|--version)
+                printf 'tmd %s\n' "$TMD_VERSION"
+                return 0
+                ;;
+            -m|--mode)
+                shift
+                [[ $# -eq 0 ]] && { printf 'Error: --mode requires an argument\n' >&2; return 1; }
+                TMD_MODE="$(normalize_mode_flag "$1")" || {
+                    printf 'Error: invalid mode "%s"\n' "$1" >&2
+                    return 1
+                }
+                [[ "$TMD_MODE" != "audio" ]] && TMD_VIDEO_MODE="$TMD_MODE"
+                ;;
+            -f|--fps)
+                shift
+                [[ $# -eq 0 ]] && { printf 'Error: --fps requires an argument\n' >&2; return 1; }
+                if [[ ! "$1" =~ ^[0-9]+$ ]] || (( $1 < 1 || $1 > 60 )); then
+                    printf 'Error: --fps must be an integer between 1 and 60\n' >&2
+                    return 1
+                fi
+                TMD_FPS="$1"
+                TMD_TARGET_FPS="$1"
+                ;;
+            -q|--quality)
+                shift
+                [[ $# -eq 0 ]] && { printf 'Error: --quality requires an argument\n' >&2; return 1; }
+                case "${1,,}" in
+                    lite|low|0)    TMD_QUALITY=0 ;;
+                    normal|med|1)  TMD_QUALITY=1 ;;
+                    high|full|2)   TMD_QUALITY=2 ;;
+                    *) printf 'Error: --quality must be lite, normal, or high\n' >&2; return 1 ;;
+                esac
+                ;;
+            -b|--no-sidebar)
+                TMD_SHOW_SIDEBAR=0
+                ;;
+            --debug)
+                TMD_DEBUG=1
+                ;;
+            --)
+                shift
+                [[ $# -gt 0 ]] && target_arg="$1"
+                break
+                ;;
+            -*)
+                printf 'Error: unknown option "%s"\n' "$1" >&2
+                usage >&2
+                return 1
+                ;;
+            *)
+                target_arg="$1"
+                ;;
+        esac
+        shift
+    done
+
+    check_dependencies || return 1
+    tmd_log_init
+
+    trap cleanup EXIT
+    trap on_signal INT TERM HUP
+    trap 'TMD_RESIZED=1' WINCH
+
+    ipc_start || {
+        printf 'Error: failed to initialize mpv IPC server\n' >&2
+        return 1
+    }
+
+    # Resolve initial target argument (dir, file, or URL)
+    local initial_play=""
+    if [[ -n "$target_arg" ]]; then
+        if media_is_url "$target_arg"; then
+            media_scan_dir "$PWD"
+            TMD_ACTIVE_IDX="$(media_add_url_item "$target_arg")"
+            initial_play="$target_arg"
+        elif [[ -d "$target_arg" ]]; then
+            media_scan_dir "$target_arg"
+        elif [[ -f "$target_arg" ]]; then
+            local abs_file
+            abs_file="$(cd "$(dirname "$target_arg")" && pwd)/$(basename "$target_arg")"
+            media_scan_dir "$(dirname "$abs_file")"
+            initial_play="$abs_file"
+            local i
+            for (( i = 0; i < ${#TMD_PLAYLIST[@]}; i++ )); do
+                if [[ "${TMD_PLAYLIST[i]}" == "$abs_file" ]]; then
+                    TMD_ACTIVE_IDX="$i"
+                    break
+                fi
+            done
+        else
+            printf 'Error: path not found: %s\n' "$target_arg" >&2
+            return 1
+        fi
+    else
+        media_scan_dir "$PWD"
+    fi
+
+    term_init
+    tui_redraw_all
+
+    if [[ -n "$initial_play" ]]; then
+        play_source "$initial_play"
+    fi
+
+    local poll_counter=0
+    local key=""
+
+    while (( TMD_RUNNING == 1 )); do
+        # Handle terminal resize cleanly
+        if (( TMD_RESIZED == 1 )); then
+            TMD_RESIZED=0
+            term_update_size
+            tui_redraw_all
+            if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+                render_start "$TMD_CUR_STREAM_URL" "$TMD_CUR_TIME_POS"
+            fi
+        fi
+
+        # Non-blocking single-keypress read (shorter timeout during active video playback)
+        local key_timeout="0.02"
+        local poll_limit=9
+        if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+            key_timeout="0.005"
+            poll_limit=60
+        fi
+        if IFS= read -rsn1 -t "$key_timeout" key; then
+            handle_key "$key"
+            continue
+        fi
+
+        # Step video renderer every loop tick when playing video
+        if [[ "$TMD_CUR_STATE" == "PLAYING" && "$TMD_CUR_KIND" == "video" && "$TMD_MODE" != "audio" ]]; then
+            [[ "$TMD_SHOW_HELP" -eq 0 ]] && { render_step_video || true; }
+        fi
+
+        # Poll mpv IPC & refresh HUD/spectrum roughly every ~180ms
+        (( poll_counter++ ))
+        if (( poll_counter >= poll_limit )); then
+            poll_counter=0
+            if [[ "$TMD_CUR_STATE" != "STOPPED" ]]; then
+                ipc_poll_state || true
+
+                # Track playback lifecycle: 1=armed (loading) -> 2=active -> EOF when idle returns
+                if [[ "$TMD_PLAYBACK_ARMED" -eq 1 && "$TMD_CUR_IDLE" == "no" ]]; then
+                    TMD_PLAYBACK_ARMED=2
+                elif [[ "$TMD_PLAYBACK_ARMED" -eq 2 && "$TMD_CUR_IDLE" == "yes" ]]; then
+                    TMD_PLAYBACK_ARMED=0
+                    render_stop
+                    TMD_CUR_STATE="STOPPED"
+                    step_playlist_track 1
+                    continue
+                fi
+
+                if [[ "$TMD_SHOW_HELP" -eq 0 ]]; then
+                    tui_draw_topbar
+                    tui_draw_hud
+                    if [[ "$TMD_MODE" == "audio" || "$TMD_CUR_KIND" != "video" ]]; then
+                        render_draw_audio_dashboard
+                    fi
+                fi
+            fi
+        fi
+    done
+}
+
+# Allow sourcing bin/tmd cleanly during unit tests without auto-running main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

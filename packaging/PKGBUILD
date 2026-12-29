@@ -1,0 +1,32 @@
+# Maintainer: as777ms
+pkgname=tmd
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Pure-Bash Terminal Media Dashboard with Unicode Braille/ASCII video rendering and mpv JSON IPC"
+arch=('any')
+url="https://github.com/as777ms/tmd"
+license=('MIT')
+depends=(
+    'bash>=5.0'
+    'mpv'
+    'ffmpeg'
+    'socat'
+    'gawk'
+    'coreutils'
+)
+optdepends=(
+    'yt-dlp: stream YouTube and web media URLs'
+)
+provides=('terminal-media-dashboard')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}" || cd "${srcdir}"
+    make test
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}" || cd "${srcdir}"
+    make DESTDIR="$pkgdir" PREFIX=/usr install
+}

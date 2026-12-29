@@ -1,0 +1,7 @@
+*.log
+*.tmp
+*.tar.gz
+*.tar.zst
+packaging/pkg/
+packaging/src/
+.DS_Store
